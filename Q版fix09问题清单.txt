@@ -1,0 +1,107 @@
+重新逐条核实，每个问题都对照实际代码确认。逐条重新核实。让我先确认几个关键变量的定义：现在让我逐条核实每个问题。先看买入逻辑是否检查了 ban 状态：现在让我核实几个关键问题。逐条对证实际代码。让我仔细看 _filter_common 的完整逻辑：现在让我再确认 dry_run 在报单时的实际处理：现在让我精确对照代码结构，确认每个问题的真实性。先看最核心的代码缩进：让我找到 execute_sell_logic_live 的调用来源：好的，让我逐条重新核实，基于实际代码给出精确的结论。好的，我已经有足够的信息来做逐条核实了。让我再检查 before_trading_start 中的状态持久化逻辑，这是确认问题的关键：现在让我生成完整的逐条核实报告。
+
+逐条核实结果 — 最终确认版
+问题1（高位回落+涨停打开互相屏蔽）→ ✅ 确认存在，Bug真实
+代码结构如下：
+
+code
+
+复制
+止损 if
+早盘冲高 elif
+else:                           ← 整个 else 块
+    position_high 更新
+    waterfall_triggered = ...
+    if waterfall_triggered and vwap_check:
+        if vwap<=0: 保持
+        elif current_price >= vwap:  ← waterfall_triggered 被改 False
+            waterfall_triggered = False
+    if waterfall_triggered:       ← VWAP 过滤后可能为 False
+        触发高位回落卖出
+    elif limit_break_enabled:     ← waterfall_triggered=False 时，永远到不了！
+        触发涨停打开卖出
+触发路径： high_waterfall_enabled=True → 价格先触发回落 → VWAP 检查时价格反弹 ≥VWAP → waterfall_triggered 被改 False → 涨停打开的 elif 永远跳过。
+
+验证： 确实是 elif 而非 if，受前面 waterfall_triggered 结果控制。
+
+问题2（high_waterfall_enabled=False 时 NameError）→ ✅ 确认存在，Bug真实
+当 high_waterfall_enabled=False：
+
+else 块进入
+waterfall_triggered 变量从未被赋值
+后续 if waterfall_triggered and getattr(...) → NameError 抛出
+整个 else 块崩溃，后续所有卖出条件都无法执行
+两个 bug 共享同一个根因：waterfall_triggered 只在 high_waterfall_enabled=True 时才被赋值。
+
+问题3（sell_cooldown_days 未在买入前检查）→ ❌ 不成立，已确认生效
+核实验证链：
+
+步骤	代码位置	确认结果
+卖出时写入	_update_sell_cooldown 第3385行	✅ 写入 g.banned_until[stock]
+pkl 持久化	save_state 第4464行	✅ 'banned_until': g.banned_until
+pkl 恢复	before_trading_start 第1622行	✅ 加载后归一化 key
+选股过滤	_filter_common 第1839行	✅ if stock in g.banned_until 检查并跳过
+白名单过滤	_select_limit_up_stocks 第1982行	✅ 白名单也过 _filter_common
+首板过滤	_select_first_board_stocks 内部	✅ 也调 _filter_common
+结论：机制完整，sell_cooldown_days 按预期生效。参数默认为0天（关闭），设为N天后会在N天内阻止该股进入候选池。
+
+问题4（sell_cooldown_days 未生效）→ ❌ 误报，逻辑本身没问题
+原描述：“只写入 g.banned_until 但 banned_until 没被检查”。实际上已被 _filter_common 完整使用。
+
+问题5（cost 兜底逻辑冗余）→ ⚠️ 轻微冗余，但实际无影响
+python
+
+复制
+if norm_stock in g.self_cost:
+    cost = g.self_cost[norm_stock].get('cost', 0)
+else:
+    cost = get_pos_attr(pos, 'cost_basis', 0)
+if cost <= 0:                                    # ← 兜底层
+    cost = get_pos_attr(pos, 'cost_basis', 0)    # ← 再次调用 get_pos_attr，逻辑一致
+第二层 get_pos_attr(pos, 'cost_basis', 0) 拿的还是同一个 pos 对象，不会获取"最新"成本。不过：
+
+cost > 0 时完全正常
+cost = 0 时两次调用结果相同，逻辑不变
+不会导致错误，只是语义上"兜底"意义不大
+问题6（dry_run 时 order 参数无效）→ ✅ 风险存在
+python
+
+复制
+if g.dry_run:
+    order_id = None        # 不调 order()，正确
+DryRun 分支正确：g.dry_run=True 时直接 return（不调 order），不进入正常报单分支。PTrade 不会收到无效参数。
+
+问题7（morning_profit_taken 盘中重启后残留）→ ✅ 确认存在
+python
+
+复制
+# 第1601行
+g.morning_profit_taken = set()  # before_trading_start 时清空
+
+# 第262行注释
+#     - 修复：morning_profit_taken 是纯日内状态，不再持久化（不存也不读）
+机制确认： morning_profit_taken 是纯日内 set，每天 before_trading_start 时清空，盘中重启后变成空 set（因为内存丢失）。如果盘中重启前已经触发过早盘冲高止盈，重启后该记录丢失，同一只股可能再次触发早盘冲高（理论上）。
+
+严重程度： 低。盘中重启是小概率事件，且早盘冲高是卖半仓，影响有限。
+
+问题8（白名单股票可能是非主板股）→ ✅ 逻辑漏洞确认
+python
+
+复制
+for wl_stock in g.today_whitelist:
+    if not _filter_common(wl_stock, ...):  # _filter_common 检查黑名单+冷却期
+        continue
+    candidate_stocks.append({...})  # 不检查 is_mainboard_stock
+_filter_common 不包含主板判断，只过滤黑名单+冷却期+新股。白名单股票可能是 300/688/北交所，不被过滤地加入候选池→monitor_stocks。
+
+后果： 非主板股进入监控列表，买入逻辑会跳过（execute_buy_logic_live 第3778行有 if not is_mainboard_stock(stock): continue），但卖出逻辑也跳过。实际不会造成买卖问题，但白白监控浪费资源。
+
+最终确认：Bugs清单
+#	问题	确认	严重度
+1	高位回落 VWAP 过滤后，涨停打开 elif 永远跳不到	✅ 确认	🔴P0
+2	high_waterfall_enabled=False 时 waterfall_triggered 未定义抛 NameError	✅ 确认	🔴P0
+3	sell_cooldown_days 未生效	❌ 误报	—
+4	cost 兜底逻辑冗余	⚠️ 冗余但无影响	🟡P2
+5	morning_profit_taken 盘中重启丢失	✅ 确认	🟠P1
+6	白名单可能混入非主板股票	✅ 确认	🟡P2
+7	dry_run 参数无效	❌ DryRun 分支正确	—

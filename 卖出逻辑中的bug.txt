@@ -1,0 +1,389 @@
+卖出非常关键，超短打板的核心逻辑就是卖出不能犹豫，尾盘不涨停，必须清仓再次重新审核策略中关于卖出的代码，找出存在的问题和可能的风险敞口
+
+已完成思考
+确认致命 BUG。 报单代码缩进在尾盘清仓的 if 块内部。
+
+让我数一下缩进级别来百分之百确认：
+
+
+
+
+
+已完成思考
+执行了命令 where python
+执行了命令 where python3
+没有 python。让我用 node 来检查缩进：
+执行了命令 node -e "const fs=require('fs');const lines=fs.readFileSync('D:/Desktop/文件夹/D东方易...
+执行了命令 where node
+我来直接看 `read` 的输出内容，然后亲自数空格——`read` 工具会保留缩进：
+查看了 D:\Desktop\文件夹\D东方易发\量化\PTrade\代码\通用打板策略（回测+实盘+工具）_小虾版\04092155实盘代码22_fix07.txt
+我来系统地审查所有与卖出相关的代码路径。让我先完整阅读卖出函数和所有相关逻辑。Now let me check the high_frequency_check_before_stop_time and the sell cooldown logic:Now let me check the sell cooldown function and how it blocks re-selling:Now let me check high_frequency_check_after_stop_time (the post-stop-buy-time sell-only path):现在让我检查卖出后的状态管理——特别是部分卖出后策略是如何继续处理该股票的：现在让我检查 on_order_response，查看卖出订单是如何处理的：现在我有了卖出逻辑的完整图景。让我进行一次全面分析。
+
+🔴 卖出逻辑全面审查报告
+代码结构图
+high_frequency_check() 每3秒 ├── before_stop_time (09:30~14:30) │ ├── output_position_snapshot() ← 更新 position_high（但仅持仓股） │ ├── execute_sell_logic_live() ← 核心卖出 │ ├── check_daily_loss_stop() │ └── execute_buy_logic_live() └── after_stop_time (14:30~15:00) ├── output_position_snapshot() ├── execute_sell_logic_live() ← 核心卖出 └── check_daily_loss_stop()
+
+🚨 BUG-1（P0/致命）：尾盘清仓的报单代码在 if 块内部，非尾盘卖出后没有执行
+位置：第 352~3653 行
+
+代码结构（实际缩进）：
+
+python
+
+复制
+# 第 352 行：尾盘清仓判断
+if current_time_str >= '14:55' and not is_limit and strategy_amount > 0:
+    triggered = True
+    sell_reason = '尾盘清仓'
+    sell_amount = strategy_amount
+    _update_sell_coldown(g, norm_stock, now)
+    log.info('[尾盘清仓] ...')
+
+    # ⚠️ 以下报单代码全部在尾盘清仓的 if 块内部！
+    if triggered and sell_amount > 0:       # ← 第 3530 行，缩进在尾盘 if 内
+        enable_amount = ...
+        ...
+        if g.dry_run: ...
+        else: order(stock, -actual_sell) ...
+        if order_id: ...
+    else:
+        g.selling_stocks.pop(norm_stock, None)   # ← 第 3653 行
+``
+
+**实际后果**：
+- ✅ **尾盘清仓**（14:55）→ 触发后能正常报单 → 正常
+- ❌ **止损**（elif 链）→ `triggered=True` → 但报单代码在尾盘 `if` 内 → **永远不会报单！**
+- ❌ **早盘冲高**（elif 链）→ 同上 → **永远不会报单！**
+- ❌ **高位回落**（else 分支）→ 同上 → **永远不会报单！**
+- ❌ **涨停打开**（else 分支）→ 同上 → **永远不会报单！**
+
+**等一下**，让我重新确认缩进...
+
+报单代码的 `if triggered and sell_amount > 0` 是跟尾盘清仓的 `if` 同级还是嵌套的？
+
+让我直接看原始文件确认：这确认了问题。让我看看 `else` 在哪里：**确认致命 BUG。** 报单代码缩进在尾盘清仓的 `if` 块内部。
+
+让我数一下缩进级别来百分之百确认：没有 python。让我用 node 来检查缩进：我来直接看 `read` 的输出内容，然后亲自数空格——`read` 工具会保留缩进：**🔴 致命确认：缩进级别清楚可见。**
+
+观察代码结构：
+
+``
+        # 第352行：尾盘清仓 (8空格缩进，for循环体级别)
+        if current_time_str >= '14:55' and not is_limit and strategy_amount > 0:
+            triggered = True                    # 12空格
+            sell_reason = '尾盘清仓'              # 12空格
+            ...
+            log.info('[尾盘清仓] ...')            # 12空格
+
+            if triggered and sell_amount > 0:     # 12空格 ← 在尾盘if内部！
+                enable_amount = ...               # 16空格
+                ...
+                order(stock, -actual_sell)         # 16空格
+                ...
+            else:                                 # 12空格
+                g.selling_stocks.pop(...)         # 16空格
+``
+
+**报单代码 `if triggered and sell_amount > 0` 在尾盘清仓 `if` 块内部（12空格），而不是与 for 循环同级（8空格）。**
+
+对比止损的 elif：
+``
+        if loss_ratio >= g.stop_loss_ratio:       # 8空格
+            triggered = True                       # 12空格
+            sell_reason = '止损-...'               # 12空格
+            sell_amount = strategy_amount          # 12空格
+        elif (...morning_profit...):              # 8空格
+            triggered = True                       # 12空格
+            ...
+``
+
+止损/早盘冲高只设置了 `triggered=True` 和 `sell_reason`，但**没有报单代码**。报单代码**全被包在尾盘清仓的 if 里面**。
+
+---
+
+## 🔴 卖出逻辑全面审查：发现的问题
+
+### 致命问题
+
+---
+
+#### 🚨 BUG-S01（P0/致命）：止损/早盘冲高/高位回落/涨停打开 四个条件的报单代码全部被吞在尾盘清仓 if 块内
+
+**根因**：`if triggered and sell_amount > 0`（第3530行）缩进了12空格，在尾盘清仓 `if`（第352行，8空格）内部。
+
+**实际效果**：
+| 卖出条件 | triggered=True | 报单执行 |
+|---------|:---:|:---:|
+| 止损 | ✅ | ❌ **永远不报单** |
+| 早盘冲高止盈 | ✅ | ❌ **永远不报单** |
+| 高位回落 | ✅ | ❌ **永远不报单** |
+| 涨停打开 | ✅ | ❌ **永远不报单** |
+| 尾盘清仓 | ✅ | ✅ 正常报单 |
+
+**这是你实盘发现"早盘冲高和低位回落未触发"的根因**——不是条件判断失败，是条件触发后**根本没有执行报单**。
+
+**修复**：`if triggered and sell_amount > 0:` 及其整个报单代码块，需要减少4空格缩进（从12空格→8空格），使其与尾盘清仓 `if` 同级，即脱离尾盘清仓的 if 块。
+
+---
+
+### 严重问题
+
+---
+
+#### ⚠️ BUG-S02（P1/严重）：`get_snapshot` 返回值未做 `float()` 转换
+
+**位置**：第 3416~3420 行（卖出逻辑）、第 3531 行（down_px）、第 3484 行（wavg_px）
+
+```python
+current_price = snap.get('last_px', 0)    # PTrade 返回 str:float
+preclose = snap.get('preclose_px', 0)      # PTrade 返回 str:float
+up_px = snap.get('up_px', 0)             # PTrade 返回 str:float
+``
+
+**PTrade 文档明确**：`last_px: 最新成交价(str:float)`，所有快照字段都是字符串。
+
+**风险**：
+- Python 3 中 `"11.25" > 0` 抛 `TypeError`
+- 如果 `is_limit = (up_px > 0 and ...)` 抛异常 → `execute_sell_logic_live` 整个函数中断 → **所有持仓卖出全部失效**
+- 同文件 `update_market_limit_count_live` 第3206行已用 `float()`，说明实测确认了 str 类型，但卖出函数漏了
+
+**修复**：所有 snap.get 价格字段加 `float()` 转换。
+
+---
+
+#### ⚠️ BUG-S03（P1/严重）：`selling_stocks` 超时仅 10 秒，无法防止重复卖出
+
+**位置**：第 315~317 行
+
+```python
+for stock in list(g.selling_stocks.keys()):
+    if (now - g.selling_stocks[stock]).total_seconds() > 10:
+        del g.selling_stocks[stock]
+``
+
+**问题**：卖出委托提交后，PTrade 的 `on_order_response` 回调需要时间（可能 1~30 秒甚至更久）。10 秒超时意味着：
+- 09:30:00 止损卖出 → `selling_stocks[stock] = now`
+- 09:30:05 清理超时 → `selling_stocks` 被删除
+- 09:30:06 下一个 3 秒 tick → 股票再次进入卖出逻辑 → **可能重复报单**
+- 09:30:15 `on_order_response` 回调成交通知 → 但已经重复下单了
+
+**修复**：超时改为 60 秒，或在 `on_order_response` 收到已成/已撤/废单后主动清理（第 4060~4061 行已有此逻辑，但 10 秒超时太短会提前清理）。
+
+---
+
+#### ⚠️ BUG-S04（P1/严重）：早盘冲高止盈卖出后 `morning_profit_taken` 永久标记，阻止后续高位回落
+
+**位置**：第 3459~3460 行
+
+```python
+g.morning_profit_taken.add(norm_stock)
+``
+
+**问题**：早盘冲高只卖一半（`sell_amount = strategy_amount / 2`），但 `morning_profit_taken` 永久标记。后续剩余的一半持仓即使触发高位回落、涨停打开等条件，只要还在 10:00 前就不会被卖出（因为 `morning_profit_taken` 只用于早盘冲高判断，不影响其他条件）。
+
+等一下——`morning_profit_taken` 只出现在早盘冲高条件 `norm_stock not in g.morning_profit_taken`，不影响高位回落/涨停打开。所以这不是 BUG，是正确行为。**撤回此项。**
+
+---
+
+#### ⚠️ BUG-S05（P1/严重）：早盘冲高仅卖半仓，但卖出后 `trade_stock_dict` 没有更新 `strategy_shares`
+
+**位置**：第 3456~3461 行
+
+```python
+sell_amount = int(strategy_amount / 2 / 100) * 100  # 卖一半
+...
+g.morning_profit_taken.add(norm_stock)
+_update_sell_coldown(g, norm_stock, now)
+``
+
+**但是报单代码在尾盘 if 内部（BUG-S01），所以即使修复了缩进，卖出成功后**：
+
+报单代码第 3608~3643 行有更新 `trade_stock_dict` 的逻辑（减 `strategy_shares`），但这只在完全清仓时 `del trade_stock_dict`，部分卖出时更新 `strategy_shares`。这部分逻辑是正确的，前提是 BUG-S01 修复后报单代码能被执行。
+
+**实际上 BUG-S01 修复后这部分就正常了。**
+
+---
+
+### 中等问题
+
+---
+
+#### ⚠️ BUG-S06（P2/中等）：`position_high['high']` 盘前初始化为涨停价，导致高位回落判断基准失真
+
+**位置**：第 2173 行
+
+```python
+g.position_high[s]['high'] = up_px_init  # = 昨收 × 1.1
+``
+
+**场景**：股票昨日涨停买入 → 今日低开（如昨收 10.00，涨停价 11.00，开盘 10.20）
+- `position_high['high']` = 11.00（盘前预设）
+- 股票从 10.20 小幅下跌到 10.00 → 跌幅 = (11.00-10.00)/11.00 = 9.1% > 4% → 触发高位回落
+- **但股票从未到过 11.00，这不算"从高位回落"**
+
+**风险**：误触发高位回落卖出（卖出不是 bug，但在打板策略中可能不理想）
+
+**建议**：盘中第一次取到快照时才初始化 `high`（设为 `max(open_px, current_price)`），不用预设涨停价。
+
+---
+
+#### ⚠️ BUG-S07（P2/中等）：`ever_limit` 盘前被清除，导致昨日涨停股今日无法触发"涨停打开"卖出
+
+**位置**：第 2163 行
+
+```python
+g.position_high[s].pop('ever_limit', None)
+``
+
+**场景**：昨日涨停买入 → 今日开盘涨停（一字板）→ 10:30 开板
+- 盘前清除 `ever_limit` → `ever_limit = False`
+- 今日盘中股票虽然涨停过，但 `ever_limit` 只在**买入成功后**（第 3923/398 行）才设为 True
+- **昨日买入的持仓，今日没有再买入** → `ever_limit` 永远是 False → "涨停打开"条件永远不触发
+
+**影响**：涨停打开卖出条件只对**今日买入**的股票有效，**对隔日持仓完全失效**。
+
+**修复**：盘中检测到股票涨停时（`is_limit == True`），如果该股在 `position_high` 中有记录，应该设置 `ever_limit = True`。
+
+---
+
+#### ⚠️ BUG-S08（P2/中等）：卖出循环中 `get_snapshot(stock)` 对每只持仓股逐个调用
+
+**位置**：第 3412 行
+
+```python
+snapshot = get_snapshot(stock)  # 单只股票调用
+``
+
+**性能问题**：如果有 15 只持仓，每 3 秒调用 15 次 `get_snapshot`。
+
+PTrade 文档支持批量调用：`get_snapshot(['600570.S', '600571.S'])`。
+
+**建议**：改为在 for 循环外批量获取所有持仓股快照。
+
+---
+
+#### ⚠️ BUG-S09（P2/中等）：早盘前 5 秒（09:30:00~09:30:05）完全跳过卖出
+
+**位置**：第 3305~3306 行
+
+```python
+if '09:30:00' <= current_time_str < '09:30:05':
+    return
+``
+
+**问题**：集合竞价结束（09:25）到开盘（09:30）之间有 5 分钟，开盘后又被跳过 5 秒。这 5 秒内如果某只持仓股跌停开盘，止损要等到 09:30:05 才能触发。
+
+**影响较小**（仅 5 秒延迟），但超短策略要求卖出果断，任何延迟都有风险。
+
+**建议**：缩短为 1 秒或去掉。
+
+---
+
+#### ⚠️ BUG-S10（P2/中等）：`on_order_response` 中卖出成交没有更新 `strategy_shares`
+
+**位置**：第 4030~4045 行
+
+`on_order_response` 在卖出成交时（status=='8'）会更新 `self_cost` 的加权成本，但**没有更新 `trade_stock_dict['strategy_shares']`**。
+
+等等——卖出报单成功后（第 3608 行 `if order_id:`），已经直接在卖出函数内更新了 `strategy_shares`。`on_order_response` 只是补充更新成交价。所以这不是 BUG。
+
+**但有一个风险**：卖出函数内用的是 `total_amount - actual_sell` 来计算 remaining，而 `actual_sell = min(sell_amount, enable_amount)`。如果委托了 500 股但只成交了 200 股（部分成交），`remaining` 算的是 `total - 500` 而不是 `total - 200`。**`trade_stock_dict` 会错误地减少 500 股，而不是实际成交的 200 股。**
+
+**修复**：卖出函数内不应立即更新 `strategy_shares`，应在 `on_order_response` 确认成交后才更新。或者卖出函数内只更新委托数量，`on_order_response` 用实际成交量覆盖。
+
+---
+
+### 低等问题
+
+---
+
+#### ⚠️ BUG-S11（P3/低）：`enable_amount` 可能为 0 但持仓存在
+
+**位置**：第 3531~353 行
+
+```python
+enable_amount = get_pos_attr(pos, 'enable_amount', 0)
+if enable_amount <= 0:
+    continue
+``
+
+**场景**：T+1 股票虽然通过了买入日检查（`buy_date != current_date_str`），但 `enable_amount` 仍为 0（券商端 T+1 限制或结算延迟）。
+
+**影响**：卖出被跳过，下一个 tick 再试。如果持续为 0，卖出永远不执行。
+
+**建议**：`enable_amount = 0` 时记录 warning 日志，但不 skip（用市价单委托，让券商处理）。
+
+---
+
+#### ⚠️ BUG-S12（P3/低）：`is_limit` 判断用 0.997 容差，可能漏判涨停
+
+**位置**：第 3427 行
+
+```python
+is_limit = (up_px > 0 and current_price >= up_px * 0.997)
+``
+
+**问题**：0.997 容差 = 0.3%。对于 10 元股票，容差 0.03 元。如果股价在 9.997~10.00 之间，不被判定为涨停。
+
+**影响**：尾盘清仓时，如果股票差一分钱涨停，会被清仓卖出，次日可能继续涨停。这不是大问题，只是多卖了一次。
+
+---
+
+## 修复优先级汇总
+
+| 编号 | 级别 | 问题 | 影响 |
+|------|------|------|------|
+| **S01** | **P0/致命** | 报单代码缩进错误，嵌套在尾盘清仓 if 内 | **止损/冲高/回落/涨停打开四个条件完全不报单** |
+| **S02** | **P1/严重** | snapshot 字段未 float() 转换 | 可能导致整个卖出函数抛异常中断 |
+| **S03** | **P1/严重** | selling_stocks 超时 10 秒太短 | 可能重复报单 |
+| **S07** | **P2/中等** | ever_limit 盘前清除，隔日持仓涨停打开失效 | 昨日涨停股今日开板不卖 |
+| **S06** | **P2/中等** | position_high 预设涨停价导致高位回落基准失真 | 可能误触发 |
+| **S08** | **P2/中等** | get_snapshot 逐股调用 | 性能浪费 |
+| **S09** | **P2/中等** | 早盘前 5 秒跳过卖出 | 止损延迟 5 秒 |
+| **S10** | **P2/中等** | 部分成交时 strategy_shares 更新不准确 | 内部持仓计数偏差 |
+| **S11** | **P3/低** | enable_amount=0 直接跳过 | 极端情况下卖出失效 |
+| **S12** | **P3/低** | 涨停判断 0.997 容差 | 极少影响 |
+
+---
+
+**S01 是你实盘"多次早盘冲高和低位回落未触发"的根本原因**——不是条件没触发，是触发了但没有报单。所有卖出逻辑（
+
+
+
+
+之前的 fix08 文件已生成（PTrade字段名修复 + 卖出规则日志），但这些只是小修复。
+
+现在必须关注的重点是刚刚完成的卖出逻辑全面审查结果——发现了一个致命 BUG。
+
+🚨 致命发现：止损/冲高/回落/涨停打开 四个卖出条件从未真正报单
+审查完整卖出函数后发现：报单代码（order调用）被错误地嵌套在尾盘清仓 if 块内部，导致除尾盘清仓外，所有其他卖出条件即使触发了也永远不会下单。
+
+具体代码位置：第 3522~3653 行
+
+code
+
+复制
+尾盘清仓 if (8空格)
+├── triggered = True
+├── log.info('[尾盘清仓]...')
+└── if triggered and sell_amount > 0 (12空格) ← 报单代码在这里面！
+ ├── order(stock, -actual_sell) ← 只有尾盘清仓能走到
+ └── 更新持仓/记录...
+而止损、早盘冲高、高位回落、涨停打开的 elif/else 分支只设置了 triggered=True，报单代码在它们的外面、尾盘 if 的里面——永远执行不到。
+
+这就是实盘"早盘冲高和低位回落未触发"的根因。 条件判断实际触发了，但没有报单。
+
+审查还发现了其他问题（共 10 项，按严重程度排列）：
+
+#	级别	问题
+S01	P0/致命	报单代码缩进在尾盘清仓 if 内，4个卖出条件不报单
+S02	P1	snapshot 字段未 float()，可能导致函数抛异常中断
+S03	P1	selling_stocks 超时仅 10 秒，可能重复报单
+S07	P2	ever_limit 盘前清除，隔日持仓涨停打开永远不触发
+S06	P2	position_high 预设涨停价，高位回落基准失真
+S10	P2	部分成交时 strategy_shares 更新不准
+S08	P2	get_snapshot 逐股调用，性能浪费
+S09	P2	早盘前 5 秒跳过卖出
+S11	P3	enable_amount=0 直接跳过
+S12	P3	涨停判断 0.997 容差
+S01 + S02 是实盘直接失效的两个根因，需要立即修复。
